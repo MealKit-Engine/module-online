@@ -12,16 +12,20 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <thread>
 #include <unordered_map>
 
 #pragma warning(push, 0)
+#include <eos_achievements.h>
 #include <eos_connect.h>
+#include <eos_leaderboards.h>
 #include <eos_lobby.h>
 #include <eos_logging.h>
 #include <eos_p2p.h>
 #include <eos_sdk.h>
+#include <eos_stats.h>
 #if MEALKIT_EOS_STEAM
 #include <steam/steam_api.h>
 #endif
@@ -69,6 +73,9 @@ struct Service::Impl {
     EOS_HConnect connect = nullptr;
     EOS_HLobby lobbies = nullptr;
     EOS_HP2P p2p = nullptr;
+    EOS_HAchievements achievements = nullptr;
+    EOS_HStats stats = nullptr;
+    EOS_HLeaderboards leaderboards = nullptr;
     EOS_ProductUserId localUser = nullptr;
     bool initialized = false; // EOS_Initialize (once per process)
     bool available = false;
@@ -401,6 +408,9 @@ bool Service::init() {
     m->connect = EOS_Platform_GetConnectInterface(m->platform);
     m->lobbies = EOS_Platform_GetLobbyInterface(m->platform);
     m->p2p = EOS_Platform_GetP2PInterface(m->platform);
+    m->achievements = EOS_Platform_GetAchievementsInterface(m->platform);
+    m->stats = EOS_Platform_GetStatsInterface(m->platform);
+    m->leaderboards = EOS_Platform_GetLeaderboardsInterface(m->platform);
     m->name = userName();
     if (m->name.empty()) m->name = "Player";
     m->loginDone = false;
@@ -633,6 +643,108 @@ u64 Service::takeJoinRequest() {
 std::unique_ptr<net::Transport> Service::createTransport() {
     if (!m->available) return nullptr;
     return std::make_unique<Impl::Transport>(m);
+}
+
+void Service::platformUnlock(const char* id) {
+    if (!m->localUser) return;
+    const char* ids[] = {id}; // EOS copies the ids during the call
+    EOS_Achievements_UnlockAchievementsOptions o = {};
+    o.ApiVersion = EOS_ACHIEVEMENTS_UNLOCKACHIEVEMENTS_API_LATEST;
+    o.UserId = m->localUser;
+    o.AchievementIds = ids;
+    o.AchievementsCount = 1;
+    EOS_Achievements_UnlockAchievements(m->achievements, &o, nullptr,
+                                        [](const EOS_Achievements_OnUnlockAchievementsCompleteCallbackInfo* info) {
+                                            if (info->ResultCode != EOS_EResult::EOS_Success)
+                                                MEALKIT_WARN("EOS: could not unlock an achievement (%s)",
+                                                             EOS_EResult_ToString(info->ResultCode));
+                                        });
+}
+
+namespace {
+void ingestStat(EOS_HStats stats, EOS_ProductUserId user, const char* name, i32 amount) {
+    EOS_Stats_IngestData data = {};
+    data.ApiVersion = EOS_STATS_INGESTDATA_API_LATEST;
+    data.StatName = name;
+    data.IngestAmount = amount;
+    EOS_Stats_IngestStatOptions o = {};
+    o.ApiVersion = EOS_STATS_INGESTSTAT_API_LATEST;
+    o.LocalUserId = user;
+    o.TargetUserId = user;
+    o.Stats = &data;
+    o.StatsCount = 1;
+    EOS_Stats_IngestStat(stats, &o, nullptr, [](const EOS_Stats_IngestStatCompleteCallbackInfo* info) {
+        if (info->ResultCode != EOS_EResult::EOS_Success)
+            MEALKIT_WARN("EOS: could not send a stat (%s)", EOS_EResult_ToString(info->ResultCode));
+    });
+}
+} // namespace
+
+// EOS stats are summed in the portal, so only the increase is sent (a decrease can't be expressed and stays local)
+void Service::platformSetStat(const char* name, i32 value, i32 previous) {
+    if (!m->localUser) return;
+    if (value > previous) ingestStat(m->stats, m->localUser, name, value - previous);
+}
+
+// The board is fed by the stat of the same name (portal: aggregation max)
+void Service::platformSubmitScore(const char* board, i32 score) {
+    if (!m->localUser) return;
+    ingestStat(m->stats, m->localUser, board, score);
+}
+
+void Service::platformLeaderboard(const char* board, u32 count, Leaderboard& out) {
+    struct Query {
+        Leaderboard* out;
+        u32 count;
+        EOS_HLeaderboards handle;
+        EOS_ProductUserId user;
+    };
+    EOS_Leaderboards_QueryLeaderboardRanksOptions o = {};
+    o.ApiVersion = EOS_LEADERBOARDS_QUERYLEADERBOARDRANKS_API_LATEST;
+    o.LeaderboardId = board;
+    o.LocalUserId = m->localUser;
+    EOS_Leaderboards_QueryLeaderboardRanks(
+        m->leaderboards, &o, new Query{&out, count, m->leaderboards, m->localUser},
+        [](const EOS_Leaderboards_OnQueryLeaderboardRanksCompleteCallbackInfo* info) {
+            const std::unique_ptr<Query> q(static_cast<Query*>(info->ClientData));
+            if (info->ResultCode != EOS_EResult::EOS_Success) {
+                MEALKIT_WARN("EOS: leaderboard query failed (%s)", EOS_EResult_ToString(info->ResultCode));
+                q->out->state = LeaderboardState::Failed;
+                return;
+            }
+            EOS_Leaderboards_GetLeaderboardRecordCountOptions countOptions = {};
+            countOptions.ApiVersion = EOS_LEADERBOARDS_GETLEADERBOARDRECORDCOUNT_API_LATEST;
+            u32 total = EOS_Leaderboards_GetLeaderboardRecordCount(q->handle, &countOptions);
+            if (total > q->count) total = q->count;
+            q->out->entries.clear();
+            for (u32 i = 0; i < total; ++i) {
+                EOS_Leaderboards_CopyLeaderboardRecordByIndexOptions c = {};
+                c.ApiVersion = EOS_LEADERBOARDS_COPYLEADERBOARDRECORDBYINDEX_API_LATEST;
+                c.LeaderboardRecordIndex = i;
+                EOS_Leaderboards_LeaderboardRecord* record = nullptr;
+                if (EOS_Leaderboards_CopyLeaderboardRecordByIndex(q->handle, &c, &record) != EOS_EResult::EOS_Success) continue;
+                LeaderboardEntry e;
+                e.userId = hashUserId(record->UserId);
+                if (record->UserDisplayName) e.name = record->UserDisplayName;
+                e.rank = static_cast<i32>(record->Rank);
+                e.score = record->Score;
+                q->out->entries.push_back(e);
+                EOS_Leaderboards_LeaderboardRecord_Release(record);
+            }
+            // The own record, if it is in the loaded part of the board
+            q->out->ownRank = 0;
+            q->out->ownScore = 0;
+            EOS_Leaderboards_CopyLeaderboardRecordByUserIdOptions own = {};
+            own.ApiVersion = EOS_LEADERBOARDS_COPYLEADERBOARDRECORDBYUSERID_API_LATEST;
+            own.UserId = q->user;
+            EOS_Leaderboards_LeaderboardRecord* record = nullptr;
+            if (EOS_Leaderboards_CopyLeaderboardRecordByUserId(q->handle, &own, &record) == EOS_EResult::EOS_Success) {
+                q->out->ownRank = static_cast<i32>(record->Rank);
+                q->out->ownScore = record->Score;
+                EOS_Leaderboards_LeaderboardRecord_Release(record);
+            }
+            q->out->state = LeaderboardState::Ready;
+        });
 }
 
 } // namespace mealkit::online

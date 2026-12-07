@@ -3,11 +3,11 @@
 @format module 1
 type engine
 name online-steam
-version 0.1.3
+version 0.2.0
 engine 0.9
 kind view
 layer framework
-requires online 0.1
+requires online 0.2
 provides online-backend
 tags online
 summary Steam backend of online::Service (SDK outside the repo; built when the SDK is present, MEALKIT_ONLINE)

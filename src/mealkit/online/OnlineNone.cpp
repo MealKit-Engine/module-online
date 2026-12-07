@@ -41,4 +41,10 @@ void Service::setLobbyOwner(u64) {}
 u64 Service::takeJoinRequest() { return 0; }
 std::unique_ptr<net::Transport> Service::createTransport() { return nullptr; }
 
+// Never called: available() is always false, so achievements, stats and scores stay in the progress file (OnlineProgress.cpp)
+void Service::platformUnlock(const char*) {}
+void Service::platformSetStat(const char*, i32, i32) {}
+void Service::platformSubmitScore(const char*, i32) {}
+void Service::platformLeaderboard(const char*, u32, Leaderboard&) {}
+
 } // namespace mealkit::online

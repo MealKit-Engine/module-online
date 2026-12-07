@@ -5,6 +5,10 @@
 
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #pragma warning(push, 0)
 #include <steam/isteamnetworkingmessages.h>
@@ -61,6 +65,91 @@ private:
     std::deque<SteamNetworkingMessage_t*> m_pending;
 };
 
+// One leaderboard operation: find the board, then upload a score or download the top entries and the own entry.
+// Lives in Service::Impl::requests until done (cancelled by shutdown).
+class BoardRequest {
+public:
+    BoardRequest(std::string board, Leaderboard* out, u32 count, bool upload, i32 score)
+        : m_board(std::move(board)), m_out(out), m_count(count), m_upload(upload), m_score(score) {}
+
+    void start() {
+        m_find.Set(SteamUserStats()->FindOrCreateLeaderboard(m_board.c_str(), k_ELeaderboardSortMethodDescending,
+                                                              k_ELeaderboardDisplayTypeNumeric),
+                   this, &BoardRequest::onFound);
+    }
+    bool done() const { return m_done; }
+
+private:
+    void fail() {
+        MEALKIT_WARN("Steam: leaderboard %s failed", m_board.c_str());
+        if (m_out) m_out->state = LeaderboardState::Failed;
+        m_done = true;
+    }
+
+    void onFound(LeaderboardFindResult_t* r, bool ioFailure) {
+        if (ioFailure || !r->m_bLeaderboardFound) return fail();
+        m_handle = r->m_hSteamLeaderboard;
+        if (m_upload) {
+            m_uploaded.Set(SteamUserStats()->UploadLeaderboardScore(m_handle, k_ELeaderboardUploadScoreMethodKeepBest,
+                                                                     m_score, nullptr, 0),
+                           this, &BoardRequest::onUploaded);
+        } else {
+            m_top.Set(SteamUserStats()->DownloadLeaderboardEntries(m_handle, k_ELeaderboardDataRequestGlobal, 1,
+                                                                    static_cast<int>(m_count)),
+                      this, &BoardRequest::onTop);
+        }
+    }
+
+    void onUploaded(LeaderboardScoreUploaded_t* r, bool ioFailure) {
+        if (ioFailure || !r->m_bSuccess) MEALKIT_WARN("Steam: could not upload a score to %s", m_board.c_str());
+        m_done = true;
+    }
+
+    void onTop(LeaderboardScoresDownloaded_t* r, bool ioFailure) {
+        if (ioFailure) return fail();
+        m_out->entries.clear();
+        for (int i = 0; i < r->m_cEntryCount; ++i) {
+            LeaderboardEntry_t e;
+            if (!SteamUserStats()->GetDownloadedLeaderboardEntry(r->m_hSteamLeaderboardEntries, i, &e, nullptr, 0)) continue;
+            LeaderboardEntry entry;
+            entry.userId = e.m_steamIDUser.ConvertToUint64();
+            entry.name = SteamFriends()->GetFriendPersonaName(e.m_steamIDUser);
+            entry.rank = e.m_nGlobalRank;
+            entry.score = e.m_nScore;
+            m_out->entries.push_back(entry);
+        }
+        // The own entry: the range 0..0 around the user is just that entry (none if the user has no score)
+        m_own.Set(SteamUserStats()->DownloadLeaderboardEntries(m_handle, k_ELeaderboardDataRequestGlobalAroundUser, 0, 0), this,
+                  &BoardRequest::onOwn);
+    }
+
+    void onOwn(LeaderboardScoresDownloaded_t* r, bool ioFailure) {
+        if (ioFailure) return fail();
+        m_out->ownRank = 0;
+        m_out->ownScore = 0;
+        LeaderboardEntry_t e;
+        if (r->m_cEntryCount > 0 &&
+            SteamUserStats()->GetDownloadedLeaderboardEntry(r->m_hSteamLeaderboardEntries, 0, &e, nullptr, 0)) {
+            m_out->ownRank = e.m_nGlobalRank;
+            m_out->ownScore = e.m_nScore;
+        }
+        m_out->state = LeaderboardState::Ready;
+        m_done = true;
+    }
+
+    std::string m_board;
+    Leaderboard* m_out;
+    u32 m_count;
+    bool m_upload;
+    i32 m_score;
+    SteamLeaderboard_t m_handle = 0;
+    bool m_done = false;
+    CCallResult<BoardRequest, LeaderboardFindResult_t> m_find;
+    CCallResult<BoardRequest, LeaderboardScoreUploaded_t> m_uploaded;
+    CCallResult<BoardRequest, LeaderboardScoresDownloaded_t> m_top;
+    CCallResult<BoardRequest, LeaderboardScoresDownloaded_t> m_own;
+};
+
 } // namespace
 
 struct Service::Impl {
@@ -73,7 +162,16 @@ struct Service::Impl {
     CCallResult<Impl, LobbyEnter_t> entered;
     CCallback<Impl, GameLobbyJoinRequested_t> joinRequested;
 
+    // The user's stats are loaded by SteamAPI_Init (this SDK has no RequestCurrentStats), so they can be set at once
+    bool storeDirty = false; // StoreStats is called once per update, not per call
+    std::vector<std::unique_ptr<BoardRequest>> requests;
+
     Impl() : joinRequested(this, &Impl::onJoinRequested) {}
+
+    void add(std::unique_ptr<BoardRequest> request) {
+        requests.push_back(std::move(request));
+        requests.back()->start();
+    }
 
     void onCreated(LobbyCreated_t* result, bool ioFailure) {
         if (ioFailure || result->m_eResult != k_EResultOK) {
@@ -130,12 +228,24 @@ bool Service::init() {
 void Service::shutdown() {
     if (!m->available) return;
     leaveLobby();
+    m->requests.clear(); // cancels what is still waiting for Steam
+    if (m->storeDirty) SteamUserStats()->StoreStats();
     SteamAPI_Shutdown();
     m->available = false;
+    m->storeDirty = false;
 }
 
 void Service::update() {
-    if (m->available) SteamAPI_RunCallbacks();
+    if (!m->available) return;
+    SteamAPI_RunCallbacks();
+    if (m->storeDirty) {
+        SteamUserStats()->StoreStats();
+        m->storeDirty = false;
+    }
+    for (size_t i = 0; i < m->requests.size();) {
+        if (m->requests[i]->done()) m->requests.erase(m->requests.begin() + static_cast<std::ptrdiff_t>(i));
+        else ++i;
+    }
 }
 
 bool Service::available() const { return m->available; }
@@ -197,6 +307,24 @@ u64 Service::takeJoinRequest() {
 std::unique_ptr<net::Transport> Service::createTransport() {
     if (!m->available) return nullptr;
     return std::make_unique<SteamTransport>();
+}
+
+void Service::platformUnlock(const char* id) {
+    SteamUserStats()->SetAchievement(id);
+    m->storeDirty = true;
+}
+
+void Service::platformSetStat(const char* name, i32 value, i32) {
+    SteamUserStats()->SetStat(name, static_cast<int32>(value));
+    m->storeDirty = true;
+}
+
+void Service::platformSubmitScore(const char* board, i32 score) {
+    m->add(std::make_unique<BoardRequest>(board, nullptr, 0, true, score));
+}
+
+void Service::platformLeaderboard(const char* board, u32 count, Leaderboard& out) {
+    m->add(std::make_unique<BoardRequest>(board, &out, count, false, 0));
 }
 
 } // namespace mealkit::online
