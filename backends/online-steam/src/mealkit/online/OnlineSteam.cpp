@@ -1,9 +1,11 @@
 // Steam backend (compiled only in game builds with the Steamworks SDK, MEALKIT_STEAM=1).
 #include "mealkit/online/Online.h"
+#include "mealkit/online/Workshop.h"
 
 #include "mealkit/core/Log.h"
 
 #include <cstring>
+#include <filesystem>
 #include <deque>
 #include <memory>
 #include <string>
@@ -150,6 +152,93 @@ private:
     CCallResult<BoardRequest, LeaderboardScoresDownloaded_t> m_own;
 };
 
+
+// Steam is logged into once per process, by whoever asks first: the Service, or a Workshop call made before the Service exists (the mods are mounted
+// before the window opens). The last one to let go shuts it down
+int g_steamUsers = 0;
+bool g_workshopHeld = false; // workshop calls keep the login until Service::shutdown / workshopShutdown
+
+bool acquireSteam() {
+    if (g_steamUsers == 0 && !SteamAPI_Init()) {
+        MEALKIT_ERROR("Steam: SteamAPI_Init failed - is the Steam client running and steam_appid.txt next to the exe?");
+        return false;
+    }
+    ++g_steamUsers;
+    return true;
+}
+
+void releaseSteam() {
+    if (g_steamUsers > 0 && --g_steamUsers == 0) SteamAPI_Shutdown();
+}
+
+// One upload at a time: CreateItem (new items only) then SubmitItemUpdate, answered through the Steam callbacks that Service::update runs
+struct Publisher {
+    WorkshopPublishResult result;
+    WorkshopPublish what;
+    std::filesystem::path stage;
+    UGCUpdateHandle_t handle = k_UGCUpdateHandleInvalid;
+    CCallResult<Publisher, CreateItemResult_t> created;
+    CCallResult<Publisher, SubmitItemUpdateResult_t> submitted;
+
+    void fail(const std::string& why) {
+        result.state = WorkshopPublishState::Failed;
+        result.error = why;
+        MEALKIT_ERROR("Workshop: %s", why.c_str());
+        clean();
+    }
+    void clean() {
+        std::error_code ec;
+        if (!stage.empty()) std::filesystem::remove_all(stage, ec);
+        stage.clear();
+    }
+    void itemPage() { result.itemUrl = "https://steamcommunity.com/sharedfiles/filedetails/?id=" + std::to_string(result.id); }
+
+    void onCreated(CreateItemResult_t* r, bool ioFailure) {
+        if (ioFailure || r->m_eResult != k_EResultOK) {
+            fail("Steam refused to create the item (result " + std::to_string(ioFailure ? -1 : static_cast<int>(r->m_eResult)) + ")");
+            return;
+        }
+        result.id = r->m_nPublishedFileId;
+        result.legalAgreement = r->m_bUserNeedsToAcceptWorkshopLegalAgreement;
+        itemPage();
+        startUpdate();
+    }
+
+    void startUpdate() {
+        ISteamUGC* ugc = SteamUGC();
+        handle = ugc->StartItemUpdate(SteamUtils()->GetAppID(), result.id);
+        bool ok = handle != k_UGCUpdateHandleInvalid;
+        if (ok && !what.title.empty()) ok = ugc->SetItemTitle(handle, what.title.c_str());
+        if (ok && !what.description.empty()) ok = ugc->SetItemDescription(handle, what.description.c_str());
+        if (ok)
+            ok = ugc->SetItemVisibility(handle, what.visible ? k_ERemoteStoragePublishedFileVisibilityPublic
+                                                              : k_ERemoteStoragePublishedFileVisibilityPrivate);
+        if (ok) ok = ugc->SetItemContent(handle, stage.string().c_str());
+        if (ok && !what.previewFile.empty()) ok = ugc->SetItemPreview(handle, what.previewFile.c_str());
+        if (!ok) {
+            fail("Steam did not accept the item's title, content or preview (item " + std::to_string(result.id) + ")");
+            return;
+        }
+        submitted.Set(ugc->SubmitItemUpdate(handle, what.changeNote.empty() ? nullptr : what.changeNote.c_str()), this, &Publisher::onSubmitted);
+    }
+
+    void onSubmitted(SubmitItemUpdateResult_t* r, bool ioFailure) {
+        result.legalAgreement = result.legalAgreement || (!ioFailure && r->m_bUserNeedsToAcceptWorkshopLegalAgreement);
+        if (ioFailure || r->m_eResult != k_EResultOK) {
+            fail("Steam did not take the upload (result " + std::to_string(ioFailure ? -1 : static_cast<int>(r->m_eResult)) + ", item " +
+                 std::to_string(result.id) + ")");
+            return;
+        }
+        result.id = r->m_nPublishedFileId;
+        itemPage();
+        result.state = WorkshopPublishState::Done;
+        MEALKIT_INFO("Workshop: uploaded item %llu%s", static_cast<unsigned long long>(result.id),
+                     result.legalAgreement ? " (the author must accept the Workshop terms before it is visible)" : "");
+        clean();
+    }
+};
+
+Publisher g_publisher;
 } // namespace
 
 struct Service::Impl {
@@ -215,10 +304,7 @@ const char* Service::backendName() { return "Steam"; }
 
 bool Service::init() {
     if (m->available) return true;
-    if (!SteamAPI_Init()) {
-        MEALKIT_ERROR("Steam: SteamAPI_Init failed - is the Steam client running and steam_appid.txt next to the exe?");
-        return false;
-    }
+    if (!acquireSteam()) return false;
     SteamNetworkingUtils()->InitRelayNetworkAccess(); // prepares relay routes ahead of time to speed up the first connection
     m->available = true;
     MEALKIT_INFO("Steam: logged in as %s (app %u)", SteamFriends()->GetPersonaName(), SteamUtils()->GetAppID());
@@ -230,7 +316,8 @@ void Service::shutdown() {
     leaveLobby();
     m->requests.clear(); // cancels what is still waiting for Steam
     if (m->storeDirty) SteamUserStats()->StoreStats();
-    SteamAPI_Shutdown();
+    releaseSteam();
+    workshopShutdown(); // the Workshop's own hold on the login ends with the one Service of the process
     m->available = false;
     m->storeDirty = false;
 }
@@ -325,6 +412,110 @@ void Service::platformSubmitScore(const char* board, i32 score) {
 
 void Service::platformLeaderboard(const char* board, u32 count, Leaderboard& out) {
     m->add(std::make_unique<BoardRequest>(board, &out, count, false, 0));
+}
+
+} // namespace mealkit::online
+
+// ---- Workshop (online/Workshop.h)
+namespace mealkit::online {
+
+std::vector<WorkshopItem> workshopSubscribed() {
+    std::vector<WorkshopItem> items;
+    if (!g_workshopHeld) {
+        if (!acquireSteam()) return items;
+        g_workshopHeld = true;
+    }
+    ISteamUGC* ugc = SteamUGC();
+    if (!ugc) return items;
+    std::vector<PublishedFileId_t> ids(ugc->GetNumSubscribedItems());
+    if (ids.empty()) return items;
+    ids.resize(ugc->GetSubscribedItems(ids.data(), static_cast<uint32>(ids.size())));
+    for (const PublishedFileId_t id : ids) {
+        const uint32 state = ugc->GetItemState(id);
+        WorkshopItem item;
+        item.id = id;
+        char folder[1024] = {};
+        uint64 size = 0;
+        uint32 stamp = 0;
+        if ((state & k_EItemStateInstalled) && ugc->GetItemInstallInfo(id, &size, folder, sizeof folder, &stamp)) {
+            item.folder = folder;
+            item.state = (state & (k_EItemStateNeedsUpdate | k_EItemStateDownloading | k_EItemStateDownloadPending)) ? WorkshopState::NeedsUpdate
+                                                                                                                         : WorkshopState::Installed;
+        } else {
+            item.state = WorkshopState::Downloading;
+        }
+        if (item.state != WorkshopState::Installed && !(state & (k_EItemStateDownloading | k_EItemStateDownloadPending))) ugc->DownloadItem(id, true);
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+bool workshopPublish(const WorkshopPublish& what, std::string& error) {
+    namespace fs = std::filesystem;
+    Publisher& p = g_publisher;
+    if (p.result.state == WorkshopPublishState::Working) {
+        error = "an upload is already running";
+        return false;
+    }
+    std::error_code ec;
+    if (what.packFile.empty() || !fs::is_regular_file(what.packFile, ec)) {
+        error = "the pack " + what.packFile + " does not exist";
+        return false;
+    }
+    if (!what.previewFile.empty() && !fs::is_regular_file(what.previewFile, ec)) {
+        error = "the preview image " + what.previewFile + " does not exist";
+        return false;
+    }
+    if (!g_workshopHeld) {
+        if (!acquireSteam()) {
+            error = "Steam is not available (run the Steam client)";
+            return false;
+        }
+        g_workshopHeld = true;
+    }
+    // The item's folder holds only the pack and its info, so a stray file next to them is never uploaded
+    p.created.Cancel();
+    p.submitted.Cancel();
+    p.result = {};
+    p.what = {};
+    p.handle = k_UGCUpdateHandleInvalid;
+    p.stage = fs::temp_directory_path(ec) / "mealkit-workshop-stage";
+    fs::remove_all(p.stage, ec);
+    fs::create_directories(p.stage, ec);
+    const fs::path pack(what.packFile);
+    fs::copy_file(pack, p.stage / pack.filename(), fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        error = "could not copy the pack to " + p.stage.string() + ": " + ec.message();
+        p.clean();
+        return false;
+    }
+    const fs::path info = fs::path(what.packFile + ".info");
+    if (fs::is_regular_file(info, ec)) fs::copy_file(info, p.stage / info.filename(), fs::copy_options::overwrite_existing, ec);
+    p.what = what;
+    p.result.id = what.updateId;
+    p.result.state = WorkshopPublishState::Working;
+    if (what.updateId) {
+        p.itemPage();
+        p.startUpdate();
+    } else {
+        p.created.Set(SteamUGC()->CreateItem(SteamUtils()->GetAppID(), k_EWorkshopFileTypeCommunity), &p, &Publisher::onCreated);
+    }
+    if (p.result.state == WorkshopPublishState::Failed) {
+        error = p.result.error;
+        return false;
+    }
+    return true;
+}
+
+const WorkshopPublishResult& workshopPublishResult() { return g_publisher.result; }
+
+void workshopShutdown() {
+    if (!g_workshopHeld) return;
+    g_workshopHeld = false;
+    g_publisher.created.Cancel(); // before the login ends: a call result outliving SteamAPI_Shutdown would unregister itself into nothing
+    g_publisher.submitted.Cancel();
+    g_publisher.clean();
+    releaseSteam();
 }
 
 } // namespace mealkit::online
