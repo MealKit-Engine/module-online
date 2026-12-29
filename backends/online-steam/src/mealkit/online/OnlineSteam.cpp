@@ -403,6 +403,8 @@ void Service::setLobbyOwner(u64 userId) {
         MEALKIT_INFO("Steam lobby owner -> %llu (host migration)", static_cast<unsigned long long>(userId));
 }
 
+bool Service::reportPlayer(u64, ReportReason, const std::string&) { return false; } // Steamworks has no call for it: Steam's own report is on the person's profile
+
 u64 Service::takeJoinRequest() {
     const u64 id = m->pendingJoin;
     m->pendingJoin = 0;
