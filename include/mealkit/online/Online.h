@@ -14,7 +14,7 @@
 //
 // One backend is chosen at build time (implementations in per-backend .cpp files, chosen by CMake):
 //   Steam  game builds with third_party/steamworks/sdk (OnlineSteam.cpp). During development app ID 480 (Spacewar, steam_appid.txt)
-//   EOS    game builds with third_party/eos/sdk + credentials.txt (OnlineEOS.cpp). EOS Connect login with device ID (no Epic account),
+//   EOS    game builds with third_party/eos/sdk + credentials.txt, of the project or the engine (OnlineEOS.cpp). EOS Connect login with device ID (no Epic account),
 //          lobby id is a numeric code chosen by the host (lobby attribute MKCODE), user id is a 64-bit hash of the Product User ID string
 //   None   builds without an SDK and Editor builds (OnlineNone.cpp). No lobbies; connecting uses net::UdpTransport (direct IP)
 // Selected by CMake MEALKIT_ONLINE (Auto: Steam first). Console platform services (stage 5) are also added here as backends. Cloud saves (stage 1 "Saves") are added to this class in that item.
@@ -62,11 +62,13 @@ public:
     static Backend backend(); // backend included in this build
     static const char* backendName();
 
-    // Logs into the backend (Steam: the client must be running, EOS: internet, waits up to a few seconds). Always false for the None backend.
-    bool init();
+    // Logs into the backend: true when that is done. Steam answers at once (its client must be running). EOS needs the internet: this waits at
+    // most maxWaitSeconds, then the login goes on in update() (again and again while there is no internet) and available() turns true later.
+    // Always false for the None backend.
+    bool init(f64 maxWaitSeconds = 15.0);
     void shutdown();
     void update();          // call every frame (processes callbacks)
-    bool available() const; // init succeeded
+    bool available() const; // logged in
 
     // Account
     u64 localUserId() const;
@@ -107,7 +109,7 @@ public:
     // Unlocks once: true only the first time (false again for an unlocked, unknown or invalid id, or while disabled)
     bool unlockAchievement(const char* id);
     bool achievementUnlocked(const char* id) const;
-    // Sends the locally kept unlocks to the platform again (call once after init() succeeded, for unlocks made offline)
+    // Sends the locally kept unlocks to the platform again, for unlocks made offline (MatchService calls it after the login)
     void syncAchievements();
     // Stats are 32-bit integers. Call it when the value changes (each call with a new value writes the progress file)
     void setStat(const char* name, i32 value);

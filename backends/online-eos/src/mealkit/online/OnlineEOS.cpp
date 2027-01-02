@@ -1,4 +1,4 @@
-// EOS backend (game builds with the EOS SDK and third_party/eos/credentials.txt, MEALKIT_EOS=1).
+// EOS backend (game builds with the EOS SDK and credentials.txt in third_party/eos of the project or the engine, MEALKIT_EOS=1).
 // Login is EOS Connect (no Epic account). Builds that also have the Steam SDK (MEALKIT_EOS_STEAM=1) log in with a Steam web API ticket and
 // friend invites carry the lobby code through the Steam overlay (+connect_lobby <code>). Without Steam or without a Steam ID provider in the portal, device ID.
 // One OS user has one device ID, so two processes on the same PC become the same user (two-player tests need two PCs).
@@ -9,6 +9,7 @@
 
 #include "EosCredentials.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -38,7 +39,10 @@ namespace {
 constexpr const char* kSocketName = "mealkit";
 constexpr const char* kCodeKey = "MKCODE";  // lobby attribute: numeric code chosen by the host (lobbyId of joinLobby)
 constexpr const char* kBucket = "mealkit";
-constexpr f64 kLoginTimeoutSeconds = 15.0;
+constexpr f64 kTicketTimeoutSeconds = 15.0;  // Steam web API ticket; after that the device ID
+constexpr f64 kRetrySeconds = 30.0;          // after a failed login (no internet), doubled each time up to kMaxRetrySeconds
+constexpr f64 kMaxRetrySeconds = 300.0;
+constexpr f64 kOwnerTimeoutSeconds = 10.0;   // a joined lobby whose owner the SDK doesn't know yet
 constexpr const char* kSteamIdentity = "epiconlineservices"; // identity of the Steam web API ticket EOS accepts
 constexpr const char* kConnectPrefix = "+connect_lobby ";     // Steam invite string (GameOptions reads the same argument)
 
@@ -51,6 +55,10 @@ u64 hashUserId(EOS_ProductUserId id) {
     u64 h = 1469598103934665603ull;
     for (const char* c = text; *c; ++c) h = (h ^ static_cast<u8>(*c)) * 1099511628211ull;
     return h ? h : 1;
+}
+
+f64 nowSeconds() {
+    return std::chrono::duration<f64>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 EOS_P2P_SocketId socketId() {
@@ -80,8 +88,16 @@ struct Service::Impl {
     EOS_ProductUserId localUser = nullptr;
     bool initialized = false; // EOS_Initialize (once per process)
     bool available = false;
-    bool loginDone = false;
+    // Login runs while the game does (tick): the game starts without waiting, and a PC that comes online later still gets in.
+    // A login lasts about an hour, so it is renewed before it ends; available stays true meanwhile
+    bool loginBusy = false;   // an attempt is on its way
     bool deviceLogin = false; // Steam login failed, so device ID was used
+    bool ticketWait = false;  // waiting for the Steam web API ticket
+    f64 ticketSince = 0;
+    f64 retryAt = 0;          // next attempt (0: none needed)
+    f64 retryDelay = kRetrySeconds;
+    EOS_NotificationId authExpiration = EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId loginStatus = EOS_INVALID_NOTIFICATIONID;
     std::string name;
 
     LobbyState state = LobbyState::None;
@@ -90,7 +106,8 @@ struct Service::Impl {
     u64 owner = 0;
     u32 members = 0;
     u64 pendingJoin = 0;
-    EOS_HLobbySearch search = nullptr;
+    f64 joinedAt = 0;  // entered a lobby whose owner isn't known yet (state is still Joining)
+    u32 request = 0;   // counts createLobby/joinLobby/leaveLobby: an answer to an older one is thrown away
     EOS_NotificationId connectionRequest = EOS_INVALID_NOTIFICATIONID;
 
     std::unordered_map<u64, EOS_ProductUserId> users; // hash → Product User ID (from lobby members and received packets)
@@ -151,11 +168,38 @@ struct Service::Impl {
         return it == users.end() ? nullptr : it->second;
     }
 
+    // ClientData of the lobby calls. The player may have left again before the answer comes
+    struct Request {
+        Impl* self;
+        u32 id;
+        EOS_HLobbySearch search = nullptr; // released with it
+        ~Request() {
+            if (search) EOS_LobbySearch_Release(search);
+        }
+        bool current() const { return id == self->request; }
+    };
+    Request* newRequest() { return new Request{this, request}; }
+
+    void leave(const char* id) {
+        EOS_Lobby_LeaveLobbyOptions o = {};
+        o.ApiVersion = EOS_LOBBY_LEAVELOBBY_API_LATEST;
+        o.LocalUserId = localUser;
+        o.LobbyId = id;
+        EOS_Lobby_LeaveLobby(lobbies, &o, nullptr, [](const EOS_Lobby_LeaveLobbyCallbackInfo*) {});
+    }
+
+    void failLobby() {
+        if (!lobby.empty()) leave(lobby.c_str());
+        lobby.clear();
+        joinedAt = 0;
+        state = LobbyState::Failed;
+    }
+
     // Rereads lobby owner/members from the SDK's local copy (every frame, no network)
     void refreshLobby() {
         owner = 0;
         members = 0;
-        if (state != LobbyState::InLobby) return;
+        if (state != LobbyState::InLobby && joinedAt == 0) return;
         EOS_Lobby_CopyLobbyDetailsHandleOptions o = {};
         o.ApiVersion = EOS_LOBBY_COPYLOBBYDETAILSHANDLE_API_LATEST;
         o.LobbyId = lobby.c_str();
@@ -177,9 +221,19 @@ struct Service::Impl {
         EOS_LobbyDetails_Release(details);
     }
 
-    void releaseSearch() {
-        if (search) EOS_LobbySearch_Release(search);
-        search = nullptr;
+    // Inside the joined lobby once its owner is known: the lockstep session connects to them
+    void settleLobby() {
+        if (joinedAt == 0) return;
+        refreshLobby();
+        if (owner) {
+            joinedAt = 0;
+            state = LobbyState::InLobby;
+            setPresence();
+            MEALKIT_INFO("EOS: joined lobby %llu (%u members)", static_cast<unsigned long long>(code), members);
+        } else if (nowSeconds() - joinedAt > kOwnerTimeoutSeconds) {
+            MEALKIT_ERROR("EOS: lobby %llu has no owner", static_cast<unsigned long long>(code));
+            failLobby();
+        }
     }
 
     // --- Login: create device ID (keep if it exists) → Connect login → create user the first time ---
@@ -194,8 +248,9 @@ struct Service::Impl {
         EOS_Connect_CreateDeviceId(connect, &o, this, [](const EOS_Connect_CreateDeviceIdCallbackInfo* info) {
             Impl* self = static_cast<Impl*>(info->ClientData);
             if (info->ResultCode != EOS_EResult::EOS_Success && info->ResultCode != EOS_EResult::EOS_DuplicateNotAllowed) {
+                if (self->localUser) return self->renewalFailed(info->ResultCode);
                 MEALKIT_ERROR("EOS: could not create a device id (%s)", EOS_EResult_ToString(info->ResultCode));
-                self->loginDone = true;
+                self->loginEnded();
                 return;
             }
             self->connectLogin(EOS_EExternalCredentialType::EOS_ECT_DEVICEID_ACCESS_TOKEN, nullptr);
@@ -205,6 +260,101 @@ struct Service::Impl {
     void deviceIdLogin() {
         deviceLogin = true;
         login();
+    }
+
+    // First login, another try, or the renewal. Renewing keeps the kind of account: another one would be another user
+    void beginLogin() {
+        loginBusy = true;
+        retryAt = 0;
+#if MEALKIT_EOS_STEAM
+        if (!steam) steam = SteamAPI_Init();
+        if (steam && !(localUser && deviceLogin)) {
+            name = SteamFriends()->GetPersonaName();
+            if (ticket != k_HAuthTicketInvalid) SteamUser()->CancelAuthTicket(ticket);
+            ticketDone = false;
+            ticketHex.clear();
+            ticket = SteamUser()->GetAuthTicketForWebApi(kSteamIdentity);
+            ticketWait = true;
+            ticketSince = nowSeconds();
+            deviceLogin = false;
+            return;
+        }
+        if (!steam) MEALKIT_WARN("EOS: SteamAPI_Init failed (is Steam running?) - logging in with the device id");
+#endif
+        deviceIdLogin();
+    }
+
+    void loginEnded() {
+        loginBusy = false;
+        if (localUser) return;
+        retryAt = nowSeconds() + retryDelay;
+        retryDelay = std::min(retryDelay * 2, kMaxRetrySeconds);
+    }
+
+    void loginSucceeded(EOS_ProductUserId user) {
+        localUser = user;
+        remember(user);
+        loginEnded();
+        retryDelay = kRetrySeconds;
+        if (!available) listen();
+        available = true;
+    }
+
+    // The renewal failed: still logged in until the old one ends, so try again soon
+    void renewalFailed(EOS_EResult result) {
+        MEALKIT_WARN("EOS: could not renew the login (%s), trying again", EOS_EResult_ToString(result));
+        loginBusy = false;
+        retryAt = nowSeconds() + kRetrySeconds;
+    }
+
+    // After the first login: incoming connections, and the two events that ask for a new login
+    void listen() {
+        const EOS_P2P_SocketId socket = socketId();
+        EOS_P2P_AddNotifyPeerConnectionRequestOptions n = {};
+        n.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONREQUEST_API_LATEST;
+        n.LocalUserId = localUser;
+        n.SocketId = &socket;
+        connectionRequest = EOS_P2P_AddNotifyPeerConnectionRequest(
+            p2p, &n, this, [](const EOS_P2P_OnIncomingConnectionRequestInfo* info) {
+                Impl* self = static_cast<Impl*>(info->ClientData);
+                self->remember(info->RemoteUserId);
+                EOS_P2P_AcceptConnectionOptions a = {};
+                a.ApiVersion = EOS_P2P_ACCEPTCONNECTION_API_LATEST;
+                a.LocalUserId = info->LocalUserId;
+                a.RemoteUserId = info->RemoteUserId;
+                a.SocketId = info->SocketId;
+                EOS_P2P_AcceptConnection(self->p2p, &a);
+            });
+        EOS_Connect_AddNotifyAuthExpirationOptions e = {};
+        e.ApiVersion = EOS_CONNECT_ADDNOTIFYAUTHEXPIRATION_API_LATEST;
+        authExpiration = EOS_Connect_AddNotifyAuthExpiration(connect, &e, this, [](const EOS_Connect_AuthExpirationCallbackInfo* info) {
+            static_cast<Impl*>(info->ClientData)->renew();
+        });
+        EOS_Connect_AddNotifyLoginStatusChangedOptions s = {};
+        s.ApiVersion = EOS_CONNECT_ADDNOTIFYLOGINSTATUSCHANGED_API_LATEST;
+        loginStatus = EOS_Connect_AddNotifyLoginStatusChanged(connect, &s, this, [](const EOS_Connect_LoginStatusChangedCallbackInfo* info) {
+            if (info->CurrentStatus == EOS_ELoginStatus::EOS_LS_NotLoggedIn) static_cast<Impl*>(info->ClientData)->renew(); // the PC slept through it
+        });
+        MEALKIT_INFO("EOS: logged in with %s as %s (user %llu)", deviceLogin ? "the device id" : "Steam", name.c_str(),
+                     static_cast<unsigned long long>(hashUserId(localUser)));
+    }
+
+    void renew() {
+        if (!loginBusy) beginLogin();
+    }
+
+    void tick() {
+        EOS_Platform_Tick(platform);
+#if MEALKIT_EOS_STEAM
+        if (steam) SteamAPI_RunCallbacks();
+        if (ticketWait && (ticketDone || nowSeconds() - ticketSince > kTicketTimeoutSeconds)) {
+            ticketWait = false;
+            if (!ticketHex.empty()) connectLogin(EOS_EExternalCredentialType::EOS_ECT_STEAM_SESSION_TICKET, ticketHex.c_str());
+            else if (localUser) renewalFailed(EOS_EResult::EOS_TimedOut);
+            else deviceIdLogin();
+        }
+#endif
+        if (!loginBusy && retryAt != 0 && nowSeconds() >= retryAt) beginLogin();
     }
 
     void connectLogin(EOS_EExternalCredentialType type, const char* token) {
@@ -222,17 +372,18 @@ struct Service::Impl {
         EOS_Connect_Login(connect, &o, this, [](const EOS_Connect_LoginCallbackInfo* result) {
             Impl* self = static_cast<Impl*>(result->ClientData);
             if (result->ResultCode == EOS_EResult::EOS_Success) {
-                self->localUser = result->LocalUserId;
-                self->loginDone = true;
+                self->loginSucceeded(result->LocalUserId);
+            } else if (self->localUser) {
+                self->renewalFailed(result->ResultCode);
             } else if (result->ResultCode == EOS_EResult::EOS_InvalidUser && result->ContinuanceToken) {
                 EOS_Connect_CreateUserOptions c = {};
                 c.ApiVersion = EOS_CONNECT_CREATEUSER_API_LATEST;
                 c.ContinuanceToken = result->ContinuanceToken;
                 EOS_Connect_CreateUser(self->connect, &c, self, [](const EOS_Connect_CreateUserCallbackInfo* created) {
                     Impl* s = static_cast<Impl*>(created->ClientData);
-                    if (created->ResultCode == EOS_EResult::EOS_Success) s->localUser = created->LocalUserId;
-                    else MEALKIT_ERROR("EOS: could not create the user (%s)", EOS_EResult_ToString(created->ResultCode));
-                    s->loginDone = true;
+                    if (created->ResultCode == EOS_EResult::EOS_Success) return s->loginSucceeded(created->LocalUserId);
+                    MEALKIT_ERROR("EOS: could not create the user (%s)", EOS_EResult_ToString(created->ResultCode));
+                    s->loginEnded();
                 });
             } else if (!self->deviceLogin) { // Steam login failed: Steam isn't in the portal's Identity Providers or the ticket is wrong
                 MEALKIT_WARN("EOS: Steam login failed (%s) - add Steam under Identity Providers in the Epic developer "
@@ -241,7 +392,7 @@ struct Service::Impl {
                 self->deviceIdLogin();
             } else {
                 MEALKIT_ERROR("EOS: Connect login failed (%s)", EOS_EResult_ToString(result->ResultCode));
-                self->loginDone = true;
+                self->loginEnded();
             }
         });
     }
@@ -254,7 +405,7 @@ struct Service::Impl {
         o.LobbyId = lobby.c_str();
         EOS_HLobbyModification modification = nullptr;
         if (EOS_Lobby_UpdateLobbyModification(lobbies, &o, &modification) != EOS_EResult::EOS_Success) {
-            state = LobbyState::Failed;
+            failLobby();
             return;
         }
         EOS_Lobby_AttributeData data = {};
@@ -270,11 +421,13 @@ struct Service::Impl {
         EOS_Lobby_UpdateLobbyOptions u = {};
         u.ApiVersion = EOS_LOBBY_UPDATELOBBY_API_LATEST;
         u.LobbyModificationHandle = modification;
-        EOS_Lobby_UpdateLobby(lobbies, &u, this, [](const EOS_Lobby_UpdateLobbyCallbackInfo* info) {
-            Impl* self = static_cast<Impl*>(info->ClientData);
+        EOS_Lobby_UpdateLobby(lobbies, &u, newRequest(), [](const EOS_Lobby_UpdateLobbyCallbackInfo* info) {
+            const std::unique_ptr<Request> r(static_cast<Request*>(info->ClientData));
+            Impl* self = r->self;
+            if (!r->current()) return; // leaveLobby already left it
             if (info->ResultCode != EOS_EResult::EOS_Success) {
                 MEALKIT_ERROR("EOS: could not set the lobby code (%s)", EOS_EResult_ToString(info->ResultCode));
-                self->state = LobbyState::Failed;
+                self->failLobby();
                 return;
             }
             self->state = LobbyState::InLobby;
@@ -286,13 +439,11 @@ struct Service::Impl {
         EOS_LobbyModification_Release(modification);
     }
 
-    void joinFound(const EOS_LobbySearch_FindCallbackInfo* info) {
+    void joinFound(EOS_EResult result, EOS_HLobbySearch search) {
         EOS_LobbySearch_GetSearchResultCountOptions countOptions = {};
         countOptions.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
-        if (info->ResultCode != EOS_EResult::EOS_Success || EOS_LobbySearch_GetSearchResultCount(search, &countOptions) == 0) {
-            MEALKIT_ERROR("EOS: no lobby with code %llu (%s)", static_cast<unsigned long long>(code),
-                          EOS_EResult_ToString(info->ResultCode));
-            releaseSearch();
+        if (result != EOS_EResult::EOS_Success || EOS_LobbySearch_GetSearchResultCount(search, &countOptions) == 0) {
+            MEALKIT_ERROR("EOS: no lobby with code %llu (%s)", static_cast<unsigned long long>(code), EOS_EResult_ToString(result));
             state = LobbyState::Failed;
             return;
         }
@@ -300,9 +451,7 @@ struct Service::Impl {
         c.ApiVersion = EOS_LOBBYSEARCH_COPYSEARCHRESULTBYINDEX_API_LATEST;
         c.LobbyIndex = 0;
         EOS_HLobbyDetails details = nullptr;
-        const EOS_EResult copied = EOS_LobbySearch_CopySearchResultByIndex(search, &c, &details);
-        releaseSearch();
-        if (copied != EOS_EResult::EOS_Success) {
+        if (EOS_LobbySearch_CopySearchResultByIndex(search, &c, &details) != EOS_EResult::EOS_Success) {
             state = LobbyState::Failed;
             return;
         }
@@ -311,18 +460,21 @@ struct Service::Impl {
         j.LobbyDetailsHandle = details;
         j.LocalUserId = localUser;
         j.bPresenceEnabled = EOS_FALSE;
-        EOS_Lobby_JoinLobby(lobbies, &j, this, [](const EOS_Lobby_JoinLobbyCallbackInfo* joined) {
-            Impl* self = static_cast<Impl*>(joined->ClientData);
+        EOS_Lobby_JoinLobby(lobbies, &j, newRequest(), [](const EOS_Lobby_JoinLobbyCallbackInfo* joined) {
+            const std::unique_ptr<Request> r(static_cast<Request*>(joined->ClientData));
+            Impl* self = r->self;
+            if (!r->current()) { // the player gave up meanwhile
+                if (joined->ResultCode == EOS_EResult::EOS_Success) self->leave(joined->LobbyId);
+                return;
+            }
             if (joined->ResultCode != EOS_EResult::EOS_Success) {
                 MEALKIT_ERROR("EOS: could not join the lobby (%s)", EOS_EResult_ToString(joined->ResultCode));
                 self->state = LobbyState::Failed;
                 return;
             }
             self->lobby = joined->LobbyId;
-            self->state = LobbyState::InLobby;
-            self->refreshLobby();
-            self->setPresence();
-            MEALKIT_INFO("EOS: joined lobby %llu (%u members)", static_cast<unsigned long long>(self->code), self->members);
+            self->joinedAt = nowSeconds();
+            self->settleLobby();
         });
         EOS_LobbyDetails_Release(details);
     }
@@ -381,7 +533,7 @@ Service::~Service() {
 Backend Service::backend() { return Backend::EOS; }
 const char* Service::backendName() { return "EOS"; }
 
-bool Service::init() {
+bool Service::init(f64 maxWaitSeconds) {
     if (m->available) return true;
     if (!m->initialized) {
         EOS_InitializeOptions o = {};
@@ -397,96 +549,47 @@ bool Service::init() {
         EOS_Logging_SetLogLevel(EOS_ELogCategory::EOS_LC_ALL_CATEGORIES, EOS_ELogLevel::EOS_LOG_Warning);
         m->initialized = true;
     }
-    EOS_Platform_Options p = {};
-    p.ApiVersion = EOS_PLATFORM_OPTIONS_API_LATEST;
-    p.ProductId = MEALKIT_EOS_PRODUCT_ID;
-    p.SandboxId = MEALKIT_EOS_SANDBOX_ID;
-    p.DeploymentId = MEALKIT_EOS_DEPLOYMENT_ID;
-    p.ClientCredentials.ClientId = MEALKIT_EOS_CLIENT_ID;
-    p.ClientCredentials.ClientSecret = MEALKIT_EOS_CLIENT_SECRET;
-    p.Flags = EOS_PF_DISABLE_OVERLAY; // no Epic account/overlay
-    m->platform = EOS_Platform_Create(&p);
     if (!m->platform) {
-        MEALKIT_ERROR("EOS: EOS_Platform_Create failed - check third_party/eos/credentials.txt");
-        return false;
-    }
-    m->connect = EOS_Platform_GetConnectInterface(m->platform);
-    m->lobbies = EOS_Platform_GetLobbyInterface(m->platform);
-    m->p2p = EOS_Platform_GetP2PInterface(m->platform);
-    m->achievements = EOS_Platform_GetAchievementsInterface(m->platform);
-    m->stats = EOS_Platform_GetStatsInterface(m->platform);
-    m->leaderboards = EOS_Platform_GetLeaderboardsInterface(m->platform);
-    m->name = userName();
-    if (m->name.empty()) m->name = "Player";
-    m->loginDone = false;
-    m->deviceLogin = false;
-    const auto start = std::chrono::steady_clock::now();
-    const auto waiting = [&] {
-        return std::chrono::duration<f64>(std::chrono::steady_clock::now() - start).count() < kLoginTimeoutSeconds;
-    };
-
-#if MEALKIT_EOS_STEAM
-    // Steam account: web API ticket → EOS Connect (EOS_ECT_STEAM_SESSION_TICKET)
-    if (!m->steam) m->steam = SteamAPI_Init();
-    if (m->steam) {
-        m->name = SteamFriends()->GetPersonaName();
-        m->ticketDone = false;
-        m->ticketHex.clear();
-        m->ticket = SteamUser()->GetAuthTicketForWebApi(kSteamIdentity);
-        while (!m->ticketDone && waiting()) {
-            SteamAPI_RunCallbacks();
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EOS_Platform_Options p = {};
+        p.ApiVersion = EOS_PLATFORM_OPTIONS_API_LATEST;
+        p.ProductId = MEALKIT_EOS_PRODUCT_ID;
+        p.SandboxId = MEALKIT_EOS_SANDBOX_ID;
+        p.DeploymentId = MEALKIT_EOS_DEPLOYMENT_ID;
+        p.ClientCredentials.ClientId = MEALKIT_EOS_CLIENT_ID;
+        p.ClientCredentials.ClientSecret = MEALKIT_EOS_CLIENT_SECRET;
+        p.Flags = EOS_PF_DISABLE_OVERLAY; // no Epic account/overlay
+        m->platform = EOS_Platform_Create(&p);
+        if (!m->platform) {
+            MEALKIT_ERROR("EOS: EOS_Platform_Create failed - check third_party/eos/credentials.txt");
+            return false;
         }
-    } else {
-        MEALKIT_WARN("EOS: SteamAPI_Init failed (is Steam running?) - logging in with the device id");
+        m->connect = EOS_Platform_GetConnectInterface(m->platform);
+        m->lobbies = EOS_Platform_GetLobbyInterface(m->platform);
+        m->p2p = EOS_Platform_GetP2PInterface(m->platform);
+        m->achievements = EOS_Platform_GetAchievementsInterface(m->platform);
+        m->stats = EOS_Platform_GetStatsInterface(m->platform);
+        m->leaderboards = EOS_Platform_GetLeaderboardsInterface(m->platform);
+        m->name = userName();
+        if (m->name.empty()) m->name = "Player";
+        m->beginLogin();
     }
-    if (!m->ticketHex.empty())
-        m->connectLogin(EOS_EExternalCredentialType::EOS_ECT_STEAM_SESSION_TICKET, m->ticketHex.c_str());
-    else m->deviceIdLogin();
-#else
-    m->deviceIdLogin();
-#endif
 
-    // Wait for login (usually under 1 second; without internet, fails after kLoginTimeoutSeconds)
-    while (!m->loginDone && waiting()) {
-        EOS_Platform_Tick(m->platform);
+    // Usually under 1 second. Without internet it goes on in update()
+    const f64 start = nowSeconds();
+    while (!m->available && m->retryAt == 0 && nowSeconds() - start < maxWaitSeconds) {
+        m->tick();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (!m->localUser) {
-        if (!m->loginDone) MEALKIT_ERROR("EOS: login timed out (no internet?)");
-        EOS_Platform_Release(m->platform);
-        m->platform = nullptr;
-        return false;
-    }
-
-    const EOS_P2P_SocketId socket = socketId();
-    EOS_P2P_AddNotifyPeerConnectionRequestOptions n = {};
-    n.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONREQUEST_API_LATEST;
-    n.LocalUserId = m->localUser;
-    n.SocketId = &socket;
-    m->connectionRequest = EOS_P2P_AddNotifyPeerConnectionRequest(
-        m->p2p, &n, m, [](const EOS_P2P_OnIncomingConnectionRequestInfo* info) {
-            Impl* self = static_cast<Impl*>(info->ClientData);
-            self->remember(info->RemoteUserId);
-            EOS_P2P_AcceptConnectionOptions a = {};
-            a.ApiVersion = EOS_P2P_ACCEPTCONNECTION_API_LATEST;
-            a.LocalUserId = info->LocalUserId;
-            a.RemoteUserId = info->RemoteUserId;
-            a.SocketId = info->SocketId;
-            EOS_P2P_AcceptConnection(self->p2p, &a);
-        });
-    m->remember(m->localUser);
-    m->available = true;
-    MEALKIT_INFO("EOS: logged in with %s as %s (user %llu)", m->deviceLogin ? "the device id" : "Steam",
-                 m->name.c_str(),
-                 static_cast<unsigned long long>(hashUserId(m->localUser)));
-    return true;
+    if (!m->available && maxWaitSeconds > 0) MEALKIT_WARN("EOS: not logged in yet (no internet?), trying on");
+    return m->available;
 }
 
 void Service::shutdown() {
     if (m->platform) {
         leaveLobby();
-        m->releaseSearch();
+        if (m->authExpiration != EOS_INVALID_NOTIFICATIONID) EOS_Connect_RemoveNotifyAuthExpiration(m->connect, m->authExpiration);
+        if (m->loginStatus != EOS_INVALID_NOTIFICATIONID) EOS_Connect_RemoveNotifyLoginStatusChanged(m->connect, m->loginStatus);
+        m->authExpiration = m->loginStatus = EOS_INVALID_NOTIFICATIONID;
         if (m->connectionRequest != EOS_INVALID_NOTIFICATIONID)
             EOS_P2P_RemoveNotifyPeerConnectionRequest(m->p2p, m->connectionRequest);
         m->connectionRequest = EOS_INVALID_NOTIFICATIONID;
@@ -494,7 +597,8 @@ void Service::shutdown() {
         EOS_Platform_Release(m->platform);
         m->platform = nullptr;
     }
-    m->available = false;
+    m->available = m->loginBusy = m->ticketWait = false;
+    m->retryAt = 0;
     m->localUser = nullptr;
     m->users.clear();
 #if MEALKIT_EOS_STEAM
@@ -514,10 +618,8 @@ void Service::shutdown() {
 
 void Service::update() {
     if (!m->platform) return;
-    EOS_Platform_Tick(m->platform);
-#if MEALKIT_EOS_STEAM
-    if (m->steam) SteamAPI_RunCallbacks();
-#endif
+    m->tick();
+    m->settleLobby();
     m->refreshLobby();
 }
 
@@ -530,6 +632,7 @@ void Service::createLobby(u32 maxMembers) {
         m->state = LobbyState::Failed;
         return;
     }
+    ++m->request;
     m->state = LobbyState::Creating;
     std::random_device device; // lobby code only (unrelated to the simulation)
     m->code = 100000 + (static_cast<u64>(device()) % 900000); // six digits a person can read out
@@ -541,8 +644,13 @@ void Service::createLobby(u32 maxMembers) {
     o.bPresenceEnabled = EOS_FALSE;
     o.bAllowInvites = EOS_TRUE;
     o.BucketId = kBucket;
-    EOS_Lobby_CreateLobby(m->lobbies, &o, m, [](const EOS_Lobby_CreateLobbyCallbackInfo* info) {
-        Service::Impl* self = static_cast<Service::Impl*>(info->ClientData);
+    EOS_Lobby_CreateLobby(m->lobbies, &o, m->newRequest(), [](const EOS_Lobby_CreateLobbyCallbackInfo* info) {
+        const std::unique_ptr<Impl::Request> r(static_cast<Impl::Request*>(info->ClientData));
+        Impl* self = r->self;
+        if (!r->current()) { // the player gave up meanwhile
+            if (info->ResultCode == EOS_EResult::EOS_Success) self->leave(info->LobbyId);
+            return;
+        }
         if (info->ResultCode != EOS_EResult::EOS_Success) {
             MEALKIT_ERROR("EOS: could not create a lobby (%s)", EOS_EResult_ToString(info->ResultCode));
             self->state = LobbyState::Failed;
@@ -558,13 +666,14 @@ void Service::joinLobby(u64 lobbyId) {
         m->state = LobbyState::Failed;
         return;
     }
+    ++m->request;
     m->state = LobbyState::Joining;
     m->code = lobbyId;
-    m->releaseSearch();
     EOS_Lobby_CreateLobbySearchOptions o = {};
     o.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
     o.MaxResults = 1;
-    if (EOS_Lobby_CreateLobbySearch(m->lobbies, &o, &m->search) != EOS_EResult::EOS_Success) {
+    EOS_HLobbySearch search = nullptr;
+    if (EOS_Lobby_CreateLobbySearch(m->lobbies, &o, &search) != EOS_EResult::EOS_Success) {
         m->state = LobbyState::Failed;
         return;
     }
@@ -577,23 +686,22 @@ void Service::joinLobby(u64 lobbyId) {
     p.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
     p.Parameter = &data;
     p.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
-    EOS_LobbySearch_SetParameter(m->search, &p);
+    EOS_LobbySearch_SetParameter(search, &p);
     EOS_LobbySearch_FindOptions f = {};
     f.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
     f.LocalUserId = m->localUser;
-    EOS_LobbySearch_Find(m->search, &f, m, [](const EOS_LobbySearch_FindCallbackInfo* info) {
-        static_cast<Service::Impl*>(info->ClientData)->joinFound(info);
+    Impl::Request* request = m->newRequest();
+    request->search = search;
+    EOS_LobbySearch_Find(search, &f, request, [](const EOS_LobbySearch_FindCallbackInfo* info) {
+        const std::unique_ptr<Impl::Request> r(static_cast<Impl::Request*>(info->ClientData));
+        if (r->current()) r->self->joinFound(info->ResultCode, r->search);
     });
 }
 
 void Service::leaveLobby() {
-    if (m->available && m->state == LobbyState::InLobby) {
-        EOS_Lobby_LeaveLobbyOptions o = {};
-        o.ApiVersion = EOS_LOBBY_LEAVELOBBY_API_LATEST;
-        o.LocalUserId = m->localUser;
-        o.LobbyId = m->lobby.c_str();
-        EOS_Lobby_LeaveLobby(m->lobbies, &o, nullptr, [](const EOS_Lobby_LeaveLobbyCallbackInfo*) {});
-    }
+    ++m->request;
+    if (m->available && !m->lobby.empty()) m->leave(m->lobby.c_str());
+    m->joinedAt = 0;
     m->state = LobbyState::None;
     m->setPresence();
     m->lobby.clear();
