@@ -3,7 +3,7 @@
 @format module 1
 type engine
 name online
-version 0.5.0
+version 0.6.0
 engine 0.9
 kind view
 layer framework

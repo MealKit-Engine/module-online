@@ -318,7 +318,7 @@ Service::~Service() {
 Backend Service::backend() { return Backend::Steam; }
 const char* Service::backendName() { return "Steam"; }
 
-bool Service::init() {
+bool Service::init(f64) {
     if (m->available) return true;
     if (!acquireSteam()) return false;
     m->joinRequested.Register(m, &Impl::onJoinRequested);
