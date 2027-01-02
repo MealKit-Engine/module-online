@@ -381,6 +381,9 @@ void Service::leaveLobby() {
     m->state = LobbyState::None;
 }
 
+bool Service::lobbyCodes() { return false; }
+bool Service::hasInviteWindow() const { return m->available; }
+
 void Service::inviteFriends() {
     if (m->available && m->state == LobbyState::InLobby) SteamFriends()->ActivateGameOverlayInviteDialog(m->lobby);
 }

@@ -186,7 +186,11 @@ struct Service::Impl {
     void login() {
         EOS_Connect_CreateDeviceIdOptions o = {};
         o.ApiVersion = EOS_CONNECT_CREATEDEVICEID_API_LATEST;
+#ifdef _WIN32
         o.DeviceModel = "PC Windows";
+#else
+        o.DeviceModel = "PC Linux";
+#endif
         EOS_Connect_CreateDeviceId(connect, &o, this, [](const EOS_Connect_CreateDeviceIdCallbackInfo* info) {
             Impl* self = static_cast<Impl*>(info->ClientData);
             if (info->ResultCode != EOS_EResult::EOS_Success && info->ResultCode != EOS_EResult::EOS_DuplicateNotAllowed) {
@@ -595,6 +599,16 @@ void Service::leaveLobby() {
     m->lobby.clear();
     m->owner = 0;
     m->members = 0;
+}
+
+bool Service::lobbyCodes() { return true; }
+
+bool Service::hasInviteWindow() const {
+#if MEALKIT_EOS_STEAM
+    return m->available && m->steam;
+#else
+    return false;
+#endif
 }
 
 void Service::inviteFriends() {
