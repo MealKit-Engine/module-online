@@ -31,6 +31,8 @@ std::string Service::displayName() const { return {}; }
 void Service::createLobby(u32) { m->state = LobbyState::Failed; }
 void Service::joinLobby(u64) { m->state = LobbyState::Failed; }
 void Service::leaveLobby() { m->state = LobbyState::None; }
+bool Service::lobbyCodes() { return false; }
+bool Service::hasInviteWindow() const { return false; }
 void Service::inviteFriends() {}
 LobbyState Service::lobbyState() const { return m->state; }
 bool Service::isLobbyOwner() const { return false; }
