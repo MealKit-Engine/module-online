@@ -443,7 +443,8 @@ struct Service::Impl {
         EOS_LobbySearch_GetSearchResultCountOptions countOptions = {};
         countOptions.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
         if (result != EOS_EResult::EOS_Success || EOS_LobbySearch_GetSearchResultCount(search, &countOptions) == 0) {
-            MEALKIT_ERROR("EOS: no lobby with code %llu (%s)", static_cast<unsigned long long>(code), EOS_EResult_ToString(result));
+            if (result == EOS_EResult::EOS_Success || result == EOS_EResult::EOS_NotFound) MEALKIT_ERROR("EOS: no lobby with code %llu", static_cast<unsigned long long>(code));
+            else MEALKIT_ERROR("EOS: could not search for lobby %llu (%s)", static_cast<unsigned long long>(code), EOS_EResult_ToString(result));
             state = LobbyState::Failed;
             return;
         }
